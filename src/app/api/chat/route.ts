@@ -1,56 +1,57 @@
 import { NextRequest } from 'next/server';
 import Anthropic from '@anthropic-ai/sdk';
 import { v4 as uuid } from 'uuid';
-import getDb from '@/lib/db';
+import { getDb, ensureSchema } from '@/lib/db';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 export async function POST(request: NextRequest) {
   try {
+    await ensureSchema();
     const { message, sessionId, fileIds = [] } = await request.json();
 
     if (!message?.trim()) {
       return new Response(JSON.stringify({ error: 'Message is required' }), { status: 400 });
     }
 
-    const db = getDb();
+    const sql = getDb();
 
     // Resolve or create session
-    let currentSessionId = sessionId as string | undefined;
+    let currentSessionId: string = sessionId ?? '';
     if (!currentSessionId) {
       currentSessionId = uuid();
-      db.prepare(
-        'INSERT INTO chat_sessions (id, name, file_ids, created_at) VALUES (?, ?, ?, ?)'
-      ).run(currentSessionId, 'Research Chat', JSON.stringify(fileIds), new Date().toISOString());
+      await sql`
+        INSERT INTO chat_sessions (id, name, file_ids, created_at)
+        VALUES (${currentSessionId}, 'Research Chat', ${JSON.stringify(fileIds)}, ${new Date().toISOString()})
+      `;
     }
 
     // Save user message
-    db.prepare(
-      'INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run(uuid(), currentSessionId, 'user', message, new Date().toISOString());
+    await sql`
+      INSERT INTO chat_messages (id, session_id, role, content, created_at)
+      VALUES (${uuid()}, ${currentSessionId}, 'user', ${message}, ${new Date().toISOString()})
+    `;
 
     // Load selected file content
     const files =
       fileIds.length > 0
-        ? fileIds
-            .map((id: string) => db.prepare('SELECT name, content FROM files WHERE id = ?').get(id))
-            .filter(Boolean)
+        ? await sql`SELECT name, content FROM files WHERE id = ANY(${fileIds})`
         : [];
 
-    // Build conversation history (all messages in this session, excluding the new user one we just saved)
-    const allMessages = db
-      .prepare(
-        'SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC'
-      )
-      .all(currentSessionId) as { role: string; content: string }[];
+    // Full conversation history (includes the user message we just saved)
+    const history = await sql`
+      SELECT role, content FROM chat_messages
+      WHERE session_id = ${currentSessionId}
+      ORDER BY created_at ASC
+    `;
 
-    // Build Anthropic messages array
-    const anthropicMessages = allMessages.map((m) => ({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const anthropicMessages = history.map((m: any) => ({
       role: m.role as 'user' | 'assistant',
-      content: m.content,
+      content: m.content as string,
     }));
 
-    // Build system prompt with prompt caching for documents
+    // System prompt with prompt caching for documents
     const systemBlocks: Anthropic.Messages.TextBlockParam[] = [
       {
         type: 'text',
@@ -66,23 +67,22 @@ Guidelines:
     ];
 
     if (files.length > 0) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const docContent = files
-        .map(
-          (f: { name: string; content: string }) =>
-            `\n\n## Document: "${f.name}"\n\n${f.content.slice(0, 40000)}`
-        )
+        .map((f: any) => `\n\n## Document: "${f.name as string}"\n\n${(f.content as string).slice(0, 40000)}`)
         .join('\n\n---');
 
       systemBlocks.push({
         type: 'text',
         text: `# Loaded Research Documents\n${docContent}`,
-        // @ts-expect-error — cache_control is a valid extension for prompt caching
+        // @ts-expect-error — cache_control is valid for prompt caching
         cache_control: { type: 'ephemeral' },
       });
     }
 
     const encoder = new TextEncoder();
     let assistantContent = '';
+    const sid = currentSessionId;
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -96,22 +96,19 @@ Guidelines:
 
           claudeStream.on('text', (text) => {
             assistantContent += text;
-            controller.enqueue(
-              encoder.encode(`data: ${JSON.stringify({ text })}\n\n`)
-            );
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text })}\n\n`));
           });
 
           await claudeStream.finalMessage();
 
           // Persist assistant reply
-          db.prepare(
-            'INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)'
-          ).run(uuid(), currentSessionId, 'assistant', assistantContent, new Date().toISOString());
+          await sql`
+            INSERT INTO chat_messages (id, session_id, role, content, created_at)
+            VALUES (${uuid()}, ${sid}, 'assistant', ${assistantContent}, ${new Date().toISOString()})
+          `;
 
           controller.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({ done: true, sessionId: currentSessionId })}\n\n`
-            )
+            encoder.encode(`data: ${JSON.stringify({ done: true, sessionId: sid })}\n\n`)
           );
           controller.close();
         } catch (err) {
@@ -141,9 +138,9 @@ export async function DELETE(request: NextRequest) {
   try {
     const { sessionId } = await request.json();
     if (!sessionId) return new Response('Bad request', { status: 400 });
-    const db = getDb();
-    db.prepare('DELETE FROM chat_messages WHERE session_id = ?').run(sessionId);
-    db.prepare('DELETE FROM chat_sessions WHERE id = ?').run(sessionId);
+    const sql = getDb();
+    await sql`DELETE FROM chat_messages WHERE session_id = ${sessionId}`;
+    await sql`DELETE FROM chat_sessions WHERE id = ${sessionId}`;
     return new Response(JSON.stringify({ success: true }));
   } catch (error) {
     console.error('DELETE /api/chat error:', error);

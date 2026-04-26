@@ -1,43 +1,52 @@
 import { NextRequest, NextResponse } from 'next/server';
-import getDb from '@/lib/db';
+import { getDb, ensureSchema } from '@/lib/db';
 
 export async function PUT(
   request: NextRequest,
   { params }: { params: { id: string } }
 ) {
   try {
-    const db = getDb();
-    const existing = db.prepare('SELECT id FROM notes WHERE id = ?').get(params.id);
-    if (!existing) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    await ensureSchema();
+    const sql = getDb();
+    const rows = await sql`SELECT * FROM notes WHERE id = ${params.id}`;
+    if (rows.length === 0) return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
     const body = await request.json();
+    const cur = rows[0] as Record<string, unknown>;
     const now = new Date().toISOString();
 
-    const allowed = ['title', 'content', 'color', 'pos_x', 'pos_y', 'width', 'height', 'source_text'];
-    const sets: string[] = ['updated_at = ?'];
-    const values: unknown[] = [now];
+    // Merge incoming fields with current values
+    const title      = body.title      !== undefined ? body.title      : cur.title;
+    const content    = body.content    !== undefined ? body.content    : cur.content;
+    const color      = body.color      !== undefined ? body.color      : cur.color;
+    const pos_x      = body.pos_x      !== undefined ? body.pos_x      : cur.pos_x;
+    const pos_y      = body.pos_y      !== undefined ? body.pos_y      : cur.pos_y;
+    const width      = body.width      !== undefined ? body.width      : cur.width;
+    const height     = body.height     !== undefined ? body.height     : cur.height;
+    const source_text = body.source_text !== undefined ? body.source_text : cur.source_text;
+    const source_file_ids = body.source_file_ids !== undefined
+      ? JSON.stringify(body.source_file_ids)
+      : (cur.source_file_ids as string);
 
-    for (const key of allowed) {
-      if (key in body) {
-        sets.push(`${key} = ?`);
-        values.push(body[key]);
-      }
-    }
-    if ('source_file_ids' in body) {
-      sets.push('source_file_ids = ?');
-      values.push(JSON.stringify(body.source_file_ids));
-    }
+    await sql`
+      UPDATE notes SET
+        title           = ${title},
+        content         = ${content},
+        color           = ${color},
+        pos_x           = ${pos_x},
+        pos_y           = ${pos_y},
+        width           = ${width},
+        height          = ${height},
+        source_file_ids = ${source_file_ids},
+        source_text     = ${source_text ?? null},
+        updated_at      = ${now}
+      WHERE id = ${params.id}
+    `;
 
-    values.push(params.id);
-    db.prepare(`UPDATE notes SET ${sets.join(', ')} WHERE id = ?`).run(...values);
-
-    const updated = db.prepare('SELECT * FROM notes WHERE id = ?').get(params.id) as {
-      source_file_ids: string;
-      [key: string]: unknown;
-    };
+    const updated = (await sql`SELECT * FROM notes WHERE id = ${params.id}`)[0] as Record<string, unknown>;
     return NextResponse.json({
       ...updated,
-      source_file_ids: JSON.parse(updated.source_file_ids || '[]'),
+      source_file_ids: JSON.parse((updated.source_file_ids as string) || '[]'),
     });
   } catch (error) {
     console.error('PUT /api/notes/[id] error:', error);
@@ -50,10 +59,11 @@ export async function DELETE(
   { params }: { params: { id: string } }
 ) {
   try {
-    const db = getDb();
-    const existing = db.prepare('SELECT id FROM notes WHERE id = ?').get(params.id);
-    if (!existing) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    db.prepare('DELETE FROM notes WHERE id = ?').run(params.id);
+    await ensureSchema();
+    const sql = getDb();
+    const rows = await sql`SELECT id FROM notes WHERE id = ${params.id}`;
+    if (rows.length === 0) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    await sql`DELETE FROM notes WHERE id = ${params.id}`;
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('DELETE /api/notes/[id] error:', error);

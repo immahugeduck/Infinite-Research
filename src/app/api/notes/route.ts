@@ -1,18 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { v4 as uuid } from 'uuid';
-import getDb from '@/lib/db';
+import { getDb, ensureSchema } from '@/lib/db';
 import type { NoteColor } from '@/types';
 
 export async function GET() {
   try {
-    const db = getDb();
-    const rows = db.prepare('SELECT * FROM notes ORDER BY created_at ASC').all() as {
-      source_file_ids: string;
-      [key: string]: unknown;
-    }[];
-    const notes = rows.map((r) => ({
+    await ensureSchema();
+    const sql = getDb();
+    const rows = await sql`SELECT * FROM notes ORDER BY created_at ASC`;
+    const notes = rows.map((r: Record<string, unknown>) => ({
       ...r,
-      source_file_ids: JSON.parse(r.source_file_ids || '[]'),
+      source_file_ids: JSON.parse((r.source_file_ids as string) || '[]'),
     }));
     return NextResponse.json(notes);
   } catch (error) {
@@ -23,6 +21,7 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
+    await ensureSchema();
     const body = await request.json();
     const {
       title = 'New Note',
@@ -38,18 +37,17 @@ export async function POST(request: NextRequest) {
 
     const id = uuid();
     const now = new Date().toISOString();
-    const db = getDb();
+    const sql = getDb();
 
-    db.prepare(
-      `INSERT INTO notes
+    await sql`
+      INSERT INTO notes
         (id, title, content, color, pos_x, pos_y, width, height, source_file_ids, source_text, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id, title, content, color,
-      pos_x, pos_y, width, height,
-      JSON.stringify(source_file_ids), source_text ?? null,
-      now, now
-    );
+      VALUES
+        (${id}, ${title}, ${content}, ${color},
+         ${pos_x}, ${pos_y}, ${width}, ${height},
+         ${JSON.stringify(source_file_ids)}, ${source_text ?? null},
+         ${now}, ${now})
+    `;
 
     return NextResponse.json({
       id, title, content, color,

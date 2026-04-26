@@ -1,71 +1,75 @@
-import path from 'path';
-import fs from 'fs';
+import { neon } from '@neondatabase/serverless';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'research.db');
-
+// Typed wrapper so callers always get Record<string,unknown>[]
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-let db: any;
+type Row = Record<string, any>;
+type SqlFn = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<Row[]>;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function getDb(): any {
-  if (!db) {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
+let _sql: SqlFn | null = null;
 
-    // Using require to avoid bundling issues with native module
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const Database = require('better-sqlite3');
-    db = new Database(DB_PATH);
-    db.pragma('journal_mode = WAL');
-    initDb(db);
+export function getDb(): SqlFn {
+  if (!process.env.DATABASE_URL) {
+    throw new Error(
+      'DATABASE_URL is not set. Add your Neon connection string to environment variables.'
+    );
   }
-  return db;
+  if (!_sql) {
+    const raw = neon(process.env.DATABASE_URL);
+    // Cast once so every query returns Row[]
+    _sql = raw as unknown as SqlFn;
+  }
+  return _sql;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function initDb(db: any) {
-  db.exec(`
+// Idempotent schema bootstrap — runs once per cold start
+let _initialized = false;
+
+export async function ensureSchema(): Promise<void> {
+  if (_initialized) return;
+  const sql = getDb();
+
+  await sql`
     CREATE TABLE IF NOT EXISTS files (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL,
-      content TEXT NOT NULL,
-      size INTEGER NOT NULL,
+      id         TEXT PRIMARY KEY,
+      name       TEXT NOT NULL,
+      type       TEXT NOT NULL,
+      content    TEXT NOT NULL,
+      size       INTEGER NOT NULL,
       created_at TEXT NOT NULL
-    );
+    )`;
 
+  await sql`
     CREATE TABLE IF NOT EXISTS chat_sessions (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      file_ids TEXT NOT NULL DEFAULT '[]',
+      id         TEXT PRIMARY KEY,
+      name       TEXT NOT NULL,
+      file_ids   TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
-    );
+    )`;
 
+  await sql`
     CREATE TABLE IF NOT EXISTS chat_messages (
-      id TEXT PRIMARY KEY,
+      id         TEXT PRIMARY KEY,
       session_id TEXT NOT NULL,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
+      role       TEXT NOT NULL,
+      content    TEXT NOT NULL,
       created_at TEXT NOT NULL
-    );
+    )`;
 
+  await sql`
     CREATE TABLE IF NOT EXISTS notes (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL DEFAULT 'Note',
-      content TEXT NOT NULL DEFAULT '',
-      color TEXT NOT NULL DEFAULT 'blue',
-      pos_x REAL NOT NULL DEFAULT 100,
-      pos_y REAL NOT NULL DEFAULT 100,
-      width REAL NOT NULL DEFAULT 300,
-      height REAL NOT NULL DEFAULT 220,
+      id              TEXT PRIMARY KEY,
+      title           TEXT NOT NULL DEFAULT 'Note',
+      content         TEXT NOT NULL DEFAULT '',
+      color           TEXT NOT NULL DEFAULT 'blue',
+      pos_x           FLOAT NOT NULL DEFAULT 100,
+      pos_y           FLOAT NOT NULL DEFAULT 100,
+      width           FLOAT NOT NULL DEFAULT 300,
+      height          FLOAT NOT NULL DEFAULT 220,
       source_file_ids TEXT NOT NULL DEFAULT '[]',
-      source_text TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-  `);
-}
+      source_text     TEXT,
+      created_at      TEXT NOT NULL,
+      updated_at      TEXT NOT NULL
+    )`;
 
-export default getDb;
+  _initialized = true;
+}
